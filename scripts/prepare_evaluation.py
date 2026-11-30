@@ -4,8 +4,12 @@ import argparse
 import hashlib
 import json
 import re
+import sys
 from pathlib import Path
 from datetime import datetime, timezone
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from confined_io import read_confined
 
 ROLES = ['CEO', 'CTO', 'CTIO', 'CISO', 'CHRO', 'CFO']
 EXTS = {'.md', '.txt', '.csv', '.json', '.yaml', '.yml', '.pdf', '.docx', '.pptx', '.xlsx'}
@@ -21,17 +25,23 @@ def main():
     docs = args.docs.resolve()
     if not docs.is_dir():
         parser.error(f'No existe directorio: {docs}')
-    files = sorted(p for p in docs.rglob('*') if p.is_file() and p.suffix.lower() in EXTS)
+    files = []
+    for path in sorted(p for p in docs.rglob('*') if p.suffix.lower() in EXTS and (p.is_symlink() or p.is_file())):
+        relative = path.relative_to(docs).as_posix()
+        data = read_confined(docs, relative)
+        if data is None:
+            print(f'Omitido (enlace simbólico, no regular o fuera de --docs): {relative}', file=sys.stderr)
+            continue
+        files.append((path, relative, data))
     if not files:
         parser.error('No se encontraron documentos admitidos')
     out = args.output / args.project
     out.mkdir(parents=True, exist_ok=True)
     sources = []
-    for idx, path in enumerate(files, 1):
-        relative = path.relative_to(docs).as_posix()
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    for idx, (path, relative, data) in enumerate(files, 1):
+        digest = hashlib.sha256(data).hexdigest()
         sources.append({'id': f'DOC-{idx:03d}', 'path': str(path), 'relative_path': relative,
-                        'size_bytes': path.stat().st_size, 'sha256': digest, 'format': path.suffix.lower(),
+                        'size_bytes': len(data), 'sha256': digest, 'format': path.suffix.lower(),
                         'extraction_status': 'pendiente_lectura_semantica'})
     manifest = {'project_id': args.project, 'created_utc': datetime.now(timezone.utc).isoformat(),
                 'docs_directory': str(docs), 'sources': sources,
