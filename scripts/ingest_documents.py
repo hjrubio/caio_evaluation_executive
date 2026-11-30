@@ -9,6 +9,40 @@ EXTS={'.doc','.docx','.gdoc','.pdf','.pptx','.ppt','.xls','.xlsx','.csv','.tsv',
 IMAGES={'.png','.jpg','.jpeg','.webp','.gif','.bmp','.tiff','.tif','.svg'}
 OFFICE_LEGACY={'.doc','.ppt','.xls','.gdoc'}
 MAX_CHARS=1_000_000
+MAX_PACKAGE_UNCOMPRESSED=32*1024*1024
+PACKAGE_READ_CHUNK=64*1024
+
+class PackageRejected(ValueError):pass
+
+def read_package(path):
+    """Descomprime un paquete OOXML a memoria sin superar MAX_PACKAGE_UNCOMPRESSED bytes reales."""
+    limit=f'{MAX_PACKAGE_UNCOMPRESSED//(1024*1024)} MiB'
+    with zipfile.ZipFile(path) as z:
+        infos=[i for i in z.infolist() if not i.is_dir()]
+        if sum(i.file_size for i in infos)>MAX_PACKAGE_UNCOMPRESSED:
+            raise PackageRejected(f'el paquete declara más de {limit} descomprimidos; extraer manualmente o dividir el documento')
+        members={}; total=0
+        for info in infos:
+            # bzip2/lzma descomprimen cada bloque sin límite de salida; OPC solo admite stored/deflate.
+            if info.compress_type not in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):
+                raise PackageRejected(f'compresión no admitida en {info.filename}: {info.compress_type}')
+            chunks=[]
+            with z.open(info) as f:
+                while chunk:=f.read(PACKAGE_READ_CHUNK):
+                    total+=len(chunk)
+                    if total>MAX_PACKAGE_UNCOMPRESSED:
+                        raise PackageRejected(f'el contenido descomprimido supera {limit}; extraer manualmente o dividir el documento')
+                    chunks.append(chunk)
+            members[info.filename]=b''.join(chunks)
+    return members
+
+def package_stream(members):
+    """Reempaqueta sin compresión los miembros ya acotados para que python-docx/pptx no vuelvan a inflar el original."""
+    buf=io.BytesIO()
+    with zipfile.ZipFile(buf,'w',zipfile.ZIP_STORED) as z:
+        for name,data in members.items():z.writestr(name,data)
+    buf.seek(0)
+    return buf
 
 def text_decode(raw):
     for enc in ('utf-8-sig','utf-16','cp1252','latin-1'):
@@ -33,7 +67,7 @@ def extract(path):
             warnings.append('Revisar encabezados, unidades, tipos de datos y fórmulas externas; los CSV no preservan formato.')
         elif e=='.docx':
             from docx import Document
-            d=Document(path)
+            d=Document(package_stream(read_package(path)))
             for i,p in enumerate(d.paragraphs,1):
                 if p.text.strip():units.append({'locator':f'paragraph:{i}','text':p.text})
             for t,table in enumerate(d.tables,1):
@@ -53,7 +87,7 @@ def extract(path):
             warnings.append('Validar tablas, figuras y disposición visual del PDF.')
         elif e=='.pptx':
             from pptx import Presentation
-            prs=Presentation(path)
+            prs=Presentation(package_stream(read_package(path)))
             for s,slide in enumerate(prs.slides,1):
                 chunks=[]
                 for shape in slide.shapes:
@@ -67,25 +101,25 @@ def extract(path):
         elif e=='.xlsx':
             visual=True
             ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
-            with zipfile.ZipFile(path) as z:
-                shared=[]
-                if 'xl/sharedStrings.xml' in z.namelist():
-                    root=ET.fromstring(z.read('xl/sharedStrings.xml'))
-                    shared=[''.join(x.text or '' for x in si.findall('.//m:t',ns)) for si in root.findall('m:si',ns)]
-                sheets=sorted((n for n in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',n)),key=lambda n:int(re.search(r'sheet(\d+)',n).group(1)))
-                for s,name in enumerate(sheets,1):
-                    root=ET.fromstring(z.read(name))
-                    for row in root.findall('.//m:sheetData/m:row',ns):
-                        cells=[]
-                        for c in row.findall('m:c',ns):
-                            v=c.find('m:v',ns); f=c.find('m:f',ns); inline=c.find('m:is',ns)
-                            val=v.text if v is not None and v.text else ''
-                            if c.get('t')=='s' and val.isdigit() and int(val)<len(shared):val=shared[int(val)]
-                            if inline is not None:val=''.join(t.text or '' for t in inline.findall('.//m:t',ns))
-                            if f is not None:val=f'FORMULA({f.text}) cached={val}'
-                            if val:cells.append(f'{c.get("r")}={val}')
-                        if cells:units.append({'locator':f'sheet:{s}/row:{row.get("r")}', 'text':' | '.join(cells)})
-                if len(sheets)==0:warnings.append('No se encontraron hojas XML legibles.')
+            members=read_package(path)
+            shared=[]
+            if 'xl/sharedStrings.xml' in members:
+                root=ET.fromstring(members['xl/sharedStrings.xml'])
+                shared=[''.join(x.text or '' for x in si.findall('.//m:t',ns)) for si in root.findall('m:si',ns)]
+            sheets=sorted((n for n in members if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',n)),key=lambda n:int(re.search(r'sheet(\d+)',n).group(1)))
+            for s,name in enumerate(sheets,1):
+                root=ET.fromstring(members[name])
+                for row in root.findall('.//m:sheetData/m:row',ns):
+                    cells=[]
+                    for c in row.findall('m:c',ns):
+                        v=c.find('m:v',ns); f=c.find('m:f',ns); inline=c.find('m:is',ns)
+                        val=v.text if v is not None and v.text else ''
+                        if c.get('t')=='s' and val.isdigit() and int(val)<len(shared):val=shared[int(val)]
+                        if inline is not None:val=''.join(t.text or '' for t in inline.findall('.//m:t',ns))
+                        if f is not None:val=f'FORMULA({f.text}) cached={val}'
+                        if val:cells.append(f'{c.get("r")}={val}')
+                    if cells:units.append({'locator':f'sheet:{s}/row:{row.get("r")}', 'text':' | '.join(cells)})
+            if len(sheets)==0:warnings.append('No se encontraron hojas XML legibles.')
             warnings.append('Valores calculados no recalculados; validar fórmulas, tablas dinámicas, gráficos, hojas ocultas, nombres y formato en la planilla original.')
         elif e in IMAGES:
             from PIL import Image
