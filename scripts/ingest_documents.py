@@ -4,6 +4,8 @@ import argparse, csv, hashlib, io, json, re, sys, zipfile
 from pathlib import Path
 from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+from confined_io import read_confined
 
 EXTS={'.doc','.docx','.gdoc','.pdf','.pptx','.ppt','.xls','.xlsx','.csv','.tsv','.txt','.md','.png','.jpg','.jpeg','.webp','.gif','.bmp','.tiff','.tif','.svg'}
 IMAGES={'.png','.jpg','.jpeg','.webp','.gif','.bmp','.tiff','.tif','.svg'}
@@ -20,20 +22,20 @@ def xml_text(xml, ending=' '):
     root=ET.fromstring(xml)
     return ending.join(t.text for t in root.iter() if t.tag.rsplit('}',1)[-1] in ('t','v') and t.text)
 
-def extract(path):
+def extract(path,data):
     e=path.suffix.lower(); warnings=[]; units=[]; status='EXTRACTED_TEXT'; visual=False
     try:
         if e in ('.txt','.md'):
-            txt,enc=text_decode(path.read_bytes()); units=[{'locator':'line:1','text':txt}]
+            txt,enc=text_decode(data); units=[{'locator':'line:1','text':txt}]
             if enc!='utf-8-sig':warnings.append('codificación detectada: '+enc)
         elif e in ('.csv','.tsv'):
-            txt,enc=text_decode(path.read_bytes()); dial=csv.excel_tab if e=='.tsv' else csv.excel
+            txt,enc=text_decode(data); dial=csv.excel_tab if e=='.tsv' else csv.excel
             rows=list(csv.reader(io.StringIO(txt),dialect=dial))
             for i,row in enumerate(rows,1): units.append({'locator':f'row:{i}','text':json.dumps(row,ensure_ascii=False)})
             warnings.append('Revisar encabezados, unidades, tipos de datos y fórmulas externas; los CSV no preservan formato.')
         elif e=='.docx':
             from docx import Document
-            d=Document(path)
+            d=Document(io.BytesIO(data))
             for i,p in enumerate(d.paragraphs,1):
                 if p.text.strip():units.append({'locator':f'paragraph:{i}','text':p.text})
             for t,table in enumerate(d.tables,1):
@@ -44,7 +46,7 @@ def extract(path):
             warnings.append('Revisar encabezados/pies, comentarios, cuadros de texto y diseños complejos en vista original.')
         elif e=='.pdf':
             import fitz
-            with fitz.open(path) as pdf:
+            with fitz.open(stream=data,filetype='pdf') as pdf:
                 for pno,page in enumerate(pdf,1):
                     txt=page.get_text('text')
                     units.append({'locator':f'page:{pno}','text':txt})
@@ -53,7 +55,7 @@ def extract(path):
             warnings.append('Validar tablas, figuras y disposición visual del PDF.')
         elif e=='.pptx':
             from pptx import Presentation
-            prs=Presentation(path)
+            prs=Presentation(io.BytesIO(data))
             for s,slide in enumerate(prs.slides,1):
                 chunks=[]
                 for shape in slide.shapes:
@@ -67,7 +69,7 @@ def extract(path):
         elif e=='.xlsx':
             visual=True
             ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
-            with zipfile.ZipFile(path) as z:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
                 shared=[]
                 if 'xl/sharedStrings.xml' in z.namelist():
                     root=ET.fromstring(z.read('xl/sharedStrings.xml'))
@@ -90,9 +92,9 @@ def extract(path):
         elif e in IMAGES:
             from PIL import Image
             if e=='.svg':
-                txt,_=text_decode(path.read_bytes()); units=[{'locator':'image:1','text':'SVG XML (no sustituye revisión visual): '+re.sub(r'<[^>]+>',' ',txt)[:3000]}]
+                txt,_=text_decode(data); units=[{'locator':'image:1','text':'SVG XML (no sustituye revisión visual): '+re.sub(r'<[^>]+>',' ',txt)[:3000]}]
             else:
-                with Image.open(path) as im:
+                with Image.open(io.BytesIO(data)) as im:
                     units=[{'locator':'image:1','text':f'Imagen {im.width}x{im.height}, modo {im.mode}; pendiente análisis visual por el agente multimodal.'}]
             visual=True; status='PENDING_VISUAL_REVIEW'
             warnings.append('La lectura visual por un modelo multimodal es obligatoria; no suponer contenido desde metadatos. No OCR como única evidencia.')
@@ -118,14 +120,17 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('--docs',type=Path,required=True);p.add_argument('--output',type=Path,required=True);a=p.parse_args()
     docs=a.docs.resolve();a.output.mkdir(parents=True,exist_ok=True)
     if not docs.is_dir():p.error('No existe --docs')
-    entries=[]
-    for i,f in enumerate(sorted(x for x in docs.rglob('*') if x.is_file() and x.suffix.lower() in EXTS),1):
-        relative=f.relative_to(docs).as_posix();status,visual,units,warnings=extract(f)
-        rec={'id':f'DOC-{i:03d}','path':relative,'format':f.suffix.lower(),'sha256':hashlib.sha256(f.read_bytes()).hexdigest(),'size_bytes':f.stat().st_size,'status':status,'requires_visual_review':visual,'units_count':len(units),'warnings':warnings}
+    entries=[];rejected=[]
+    for f in sorted(x for x in docs.rglob('*') if x.suffix.lower() in EXTS and (x.is_symlink() or x.is_file())):
+        relative=f.relative_to(docs).as_posix();data=read_confined(docs,relative)
+        if data is None:
+            rejected.append({'path':relative,'reason':'Enlace simbólico, archivo no regular o ruta fuera de --docs: no se lee.'});continue
+        i=len(entries)+1;status,visual,units,warnings=extract(f,data)
+        rec={'id':f'DOC-{i:03d}','path':relative,'format':f.suffix.lower(),'sha256':hashlib.sha256(data).hexdigest(),'size_bytes':len(data),'status':status,'requires_visual_review':visual,'units_count':len(units),'warnings':warnings}
         entries.append(rec)
         (a.output/f'DOC-{i:03d}.json').write_text(json.dumps({'source':rec,'units':units},ensure_ascii=False,indent=2),encoding='utf-8')
-    report={'created_utc':datetime.now(timezone.utc).isoformat(),'source_dir':str(docs),'sources':entries,'gate':'BLOCKED_DOCUMENT_REVIEW' if any(r['status']!='EXTRACTED_TEXT' for r in entries) else 'READY_FOR_SEMANTIC_REVIEW','disclaimer':'Extraer texto no equivale a entender ni verificar el contenido. El gate semántico y de contexto es independiente.'}
+    report={'created_utc':datetime.now(timezone.utc).isoformat(),'source_dir':str(docs),'sources':entries,'rejected':rejected,'gate':'BLOCKED_DOCUMENT_REVIEW' if rejected or any(r['status']!='EXTRACTED_TEXT' for r in entries) else 'READY_FOR_SEMANTIC_REVIEW','disclaimer':'Extraer texto no equivale a entender ni verificar el contenido. El gate semántico y de contexto es independiente.'}
     (a.output/'multimodal_manifest.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-    print(json.dumps({'count':len(entries),'by_status':{s:sum(x['status']==s for x in entries) for s in sorted(set(x['status'] for x in entries))},'gate':report['gate']},ensure_ascii=False,indent=2))
+    print(json.dumps({'count':len(entries),'by_status':{s:sum(x['status']==s for x in entries) for s in sorted(set(x['status'] for x in entries))},'rejected':len(rejected),'gate':report['gate']},ensure_ascii=False,indent=2))
     return 0 if entries else 2
 if __name__=='__main__':sys.exit(main())

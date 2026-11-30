@@ -12,7 +12,7 @@
 ## Proceso y controles
 1. Inventariar recursivamente **todos** los archivos, detectar formatos no compatibles y registrar SHA256.
 2. Ejecutar `python scripts/ingest_documents.py --docs inputs/<proyecto> --output outputs/<proyecto>/extracted` (dependencias en `requirements-ingestion.txt`).
-3. Revisar el `multimodal_manifest.json`: `EXTRACTED_TEXT` significa solo extracción preliminar; `PENDING_VISUAL_REVIEW` requiere inspección visual multimodal; `PARTIAL_TRUNCATED`, `EXTRACTION_FAILED` y `UNSUPPORTED_NEEDS_CONVERSION` requieren corrección.
+3. Revisar el `multimodal_manifest.json`: `EXTRACTED_TEXT` significa solo extracción preliminar; `PENDING_VISUAL_REVIEW` requiere inspección visual multimodal; `PARTIAL_TRUNCATED`, `EXTRACTION_FAILED` y `UNSUPPORTED_NEEDS_CONVERSION` requieren corrección. Las rutas en `rejected` (enlaces simbólicos, archivos no regulares o fuera de `--docs`) no se leen ni se abren por otra vía: solicitar el archivo real al proponente; el gate queda en `BLOCKED_DOCUMENT_REVIEW`.
 4. Para cada página, hoja, diapositiva, imagen y sección pertinente, abrir **el original** con una herramienta capaz de interpretar contenido visual, verificar correspondencia y registrar locadores; si el agente carece de visión no declarar leído.
 5. Crear `document_review.json` con `source_id`, `sha256`, `text_review_complete`, `visual_review_complete` cuando corresponda, `tables_checked`, `calculations_checked` cuando corresponda, `coverage`, `findings`, `evidence_refs`, `limitations` y `reviewed_by`.
 6. Reconciliar contradicciones entre formatos, referencias cruzadas y diferencias de versión. No sobrescribir ni mezclar evidencias incompatibles.
